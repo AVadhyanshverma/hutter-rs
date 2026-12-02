@@ -1,0 +1,4 @@
+[build]
+# Portable AVX2 + FMA + BMI2 baseline (x86-64-v3), matching Hutter Prize test CPUs
+# (Intel Tiger Lake i7-1165G7 and AMD Zen 2).
+rustflags = ["-C", "target-cpu=x86-64-v3"]

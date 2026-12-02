@@ -1,0 +1,8 @@
+/target/
+*.zip
+*.pre
+*.ht4
+*.raw
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
