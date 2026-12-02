@@ -27,7 +27,13 @@ cargo run --release -- bench-4b /path/to/enwik6 models/proto_450k.htfw 19
 ### CPU-Only Verification (`enwik8` / `enwik9`)
 ```python
 !git clone https://github.com/<YOUR_USER>/hutter-rs.git
-!python3 hutter-rs/kaggle/kaggle_run.py cpu-check --input /kaggle/input/enwik9/enwik9 --hash-log2 22 --threads 4
+# Recommended 100 MB enwik8 prefix on Kaggle's 12h free CPU VM:
+!python3 hutter-rs/kaggle/kaggle_run.py cpu-check --input /kaggle/input/enwik9/enwik9 --max-bytes 100000000 --hash-log2 21 --threads 4
+```
+
+### Kaggle / Colab GPU Verification (`T4` / `P100`)
+```python
+!python3 hutter-rs/kaggle/kaggle_run.py gpu-check --input /kaggle/input/enwik9/enwik9 --max-bytes 100000000 --hash-log2 21
 ```
 
 ### Kaggle TPU Training (`6M+` params -> `hutter_6m.htfw`)

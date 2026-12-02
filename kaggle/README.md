@@ -1,27 +1,30 @@
-# Running `hutter_rs` on Kaggle (CPU-Only Verification + TPU Training)
+# Running `hutter_rs` on Kaggle / Colab (CPU-Only, GPU, and TPU)
 
-1. Build the tiny `< 300 KB` bundle on your machine:
+1. Build the tiny `~300 KB` bundle on your machine (or simply `!git clone` the repo directly inside Kaggle/Colab):
    ```bash
    cd /home/adhyansh/hutter/hutter_rs
    bash kaggle/build_kaggle_zip.sh
    ```
-   This produces `hutter_rs_kaggle.zip` (Cargo source, `.cargo/config.toml`, `py_train/`, `models/proto_450k.htfw`, `tests/`, and `kaggle/`).
 
-2. Upload `hutter_rs_kaggle.zip` as a Kaggle Dataset (plus `enwik9` / `enwik8` dataset).
-
-3. **Kaggle CPU-Only Check (no GPU needed, 4 vCPUs, 30 GB RAM):**
+2. **Kaggle CPU-Only Check (no GPU needed, 4 vCPUs, 30 GB RAM):**
    ```python
-   !unzip -q /kaggle/input/hutter-rs/hutter_rs_kaggle.zip -d /kaggle/working/hutter_rs
-   !python3 /kaggle/working/hutter_rs/kaggle/kaggle_run.py cpu-check \
+   # Recommended on Kaggle's 12h free CPU VM: slice 100 MB (enwik8) from enwik9 (~40-60 min)
+   !python3 hutter-rs/kaggle/kaggle_run.py cpu-check \
        --input /kaggle/input/enwik9/enwik9 \
-       --weights /kaggle/working/hutter_rs/models/proto_450k.htfw \
-       --hash-log2 22 --threads 4
+       --max-bytes 100000000 \
+       --hash-log2 21 --threads 4
    ```
-   *(Pass `--threads 1` on `enwik6`/`enwik7`/`enwik8` for a strict 1-core Hutter-legal verification, and `--test-suite` to run all 27 unit/parity tests on Kaggle CPU.)*
+   *(Pass `--threads 1` for strict 1-core Hutter-legal verification, omit `--max-bytes` for full 1 GB, and add `--test-suite` to run all 27 unit/parity tests on Kaggle CPU.)*
+
+3. **Kaggle / Colab GPU Check (`T4` / `P100`):**
+   ```python
+   !python3 hutter-rs/kaggle/kaggle_run.py gpu-check \
+       --input /kaggle/input/enwik9/enwik9 \
+       --max-bytes 100000000 --hash-log2 21
+   ```
 
 4. **Kaggle TPU Training (`6M+` parameter Transformer -> `.htfw`):**
    Attach a Kaggle TPU VM (`v3-8` / `v5e-8`) and run:
    ```python
-   !unzip -q /kaggle/input/hutter-rs/hutter_rs_kaggle.zip -d /kaggle/working/hutter_rs
-   !python3 /kaggle/working/hutter_rs/kaggle/kaggle_run.py tpu-train --input /kaggle/input/enwik9/enwik9
+   !python3 hutter-rs/kaggle/kaggle_run.py tpu-train --input /kaggle/input/enwik9/enwik9
    ```

@@ -42,14 +42,16 @@ class ActQuant(nn.Module):
         super().__init__()
         self.register_buffer("scale", torch.tensor(float(init_scale), dtype=torch.float32))
         self.register_buffer("initialized", torch.tensor(False))
+        self._init_done = False
 
     def forward(self, x: torch.Tensor, qat: bool) -> torch.Tensor:
         if self.training and qat:
             with torch.no_grad():
                 cur = (x.detach().abs().max() / 127.0).clamp(min=1e-6).to(torch.float32)
-                if not bool(self.initialized.item()):
+                if not self._init_done:
                     self.scale.copy_(cur)
                     self.initialized.fill_(True)
+                    self._init_done = True
                 else:
                     self.scale.mul_(0.98).add_(cur * 0.02)
         if not qat:
@@ -321,7 +323,7 @@ def main() -> None:
     print(f"Model params: {n_params:,} (~{n_params // 2:,} packed int4 bytes)")
 
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
-    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+    scaler = torch.amp.GradScaler("cuda", enabled=True) if use_amp else None
 
     max_start = len(raw) - args.seq_len - 1
     rng = np.random.default_rng(42)
