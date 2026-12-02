@@ -22,22 +22,24 @@ cargo test --release -- --nocapture
 cargo run --release -- bench-4b /path/to/enwik6 models/proto_450k.htfw 19
 ```
 
-## Kaggle / Colab Notebook Usage (One-Line Clone)
+## Kaggle / Colab Notebook Usage (Zero-Setup Auto-Download)
 
-### CPU-Only Verification (`enwik8` / `enwik9`)
+You don't even have to attach `enwik8`/`enwik9` manually — `kaggle_run.py` auto-detects `/kaggle/input/` or auto-downloads `enwik8`/`enwik9` from `mattmahoney.net`:
+
+### CPU-Only Verification (`enwik8` 100 MB or omit `--max-bytes` for full 1 GB `enwik9`)
 ```python
 !git clone https://github.com/AVadhyanshverma/hutter-rs.git
-# Recommended 100 MB enwik8 prefix on Kaggle's 12h free CPU VM:
-!python3 hutter-rs/kaggle/kaggle_run.py cpu-check --input /kaggle/input/enwik9/enwik9 --max-bytes 100000000 --hash-log2 21 --threads 4
+!python3 hutter-rs/kaggle/kaggle_run.py cpu-check --max-bytes 100000000 --hash-log2 21 --threads 4
 ```
 
 ### Kaggle / Colab GPU Verification (`T4` / `P100`)
 ```python
-!python3 hutter-rs/kaggle/kaggle_run.py gpu-check --input /kaggle/input/enwik9/enwik9 --max-bytes 100000000 --hash-log2 21
+!git clone https://github.com/AVadhyanshverma/hutter-rs.git
+!python3 hutter-rs/kaggle/kaggle_run.py gpu-check --max-bytes 100000000 --hash-log2 21
 ```
 
 ### Kaggle TPU Training (`6M+` params -> `hutter_6m.htfw`)
 ```python
 !git clone https://github.com/AVadhyanshverma/hutter-rs.git
-!python3 hutter-rs/kaggle/kaggle_run.py tpu-train --input /kaggle/input/enwik9/enwik9
+!python3 hutter-rs/kaggle/kaggle_run.py tpu-train
 ```
