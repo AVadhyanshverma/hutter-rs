@@ -4,7 +4,7 @@ Self-contained Kaggle / Colab runner (auto-finds /kaggle/input or auto-downloads
      !python3 hutter-rs/kaggle/kaggle_run.py cpu-check --max-bytes 100000000 --hash-log2 21 --threads 4
   2) GPU-accelerated compress + EXACT MATCH verification (Kaggle T4/P100 or Colab GPU):
      !python3 hutter-rs/kaggle/kaggle_run.py gpu-check --max-bytes 100000000 --hash-log2 21
-  3) TPU training (`d_model=192, n_layers=12, window=512`) -> `hutter_6m.htfw`:
+  3) TPU/GPU training (`--preset 2m|4m|6m`, default `6m`) -> `hutter_6m.htfw`:
      !python3 hutter-rs/kaggle/kaggle_run.py tpu-train
 """
 
@@ -137,6 +137,30 @@ def maybe_slice_input(src: Path, max_bytes: int | None) -> Path:
     return sliced
 
 
+def has_torch_xla() -> bool:
+    try:
+        import torch_xla  # type: ignore  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def add_train_parser(sub, name: str, help_text: str) -> None:
+    p = sub.add_parser(name, help=help_text)
+    p.add_argument("--input", type=Path, default=None, help="Optional path (auto-detects or auto-downloads enwik8/enwik9 if omitted)")
+    p.add_argument("--max-bytes", type=int, default=None, help="Optional prefix bytes (omit for full 1 GB enwik9; set 100000000 for enwik8)")
+    p.add_argument("--out", type=Path, default=Path("/kaggle/working/hutter_6m.htfw"))
+    p.add_argument("--preset", choices=["2m", "4m", "6m"], default="6m")
+    p.add_argument("--steps", type=int, default=40000)
+    p.add_argument("--qat-start", type=int, default=20000)
+    p.add_argument("--batch-size", type=int, default=32)
+    p.add_argument("--seq-len", type=int, default=512)
+    p.add_argument("--lr", type=float, default=2e-3)
+    p.add_argument("--save-every", type=int, default=2500)
+    p.add_argument("--val-bytes", type=int, default=1_000_000)
+    p.add_argument("--device", choices=["auto", "tpu", "cuda", "cpu"], default="auto")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -158,11 +182,8 @@ def main() -> None:
     gpu.add_argument("--stride", type=int, default=384)
     gpu.add_argument("--batch", type=int, default=32)
 
-    tpu = sub.add_parser("tpu-train", help="Preprocess and train 6M-param HTFW on Kaggle TPU")
-    tpu.add_argument("--input", type=Path, default=None, help="Optional path (auto-detects or auto-downloads enwik9 if omitted)")
-    tpu.add_argument("--out", type=Path, default=Path("/kaggle/working/hutter_6m.htfw"))
-    tpu.add_argument("--steps", type=int, default=40000)
-    tpu.add_argument("--qat-start", type=int, default=20000)
+    add_train_parser(sub, "tpu-train", "Preprocess and train ByteTransformer HTFW on Kaggle TPU/GPU")
+    add_train_parser(sub, "train", "Alias for tpu-train (auto-detects TPU/GPU)")
 
     args = ap.parse_args()
     repo_dir = Path(__file__).resolve().parent.parent
@@ -211,43 +232,59 @@ def main() -> None:
         print("[Kaggle GPU]", " ".join(cmd))
         subprocess.run(cmd, cwd=repo_dir, check=True)
 
-    elif args.cmd == "tpu-train":
-        resolved = resolve_input(args.input, None)
+    elif args.cmd in ("tpu-train", "train"):
+        resolved = resolve_input(args.input, args.max_bytes)
+        inp = maybe_slice_input(resolved, args.max_bytes)
         work_dir = Path("/kaggle/working") if Path("/kaggle/working").exists() else Path("/tmp")
-        pre_path = work_dir / "train.pre"
+        tag = f"_{args.max_bytes}" if args.max_bytes else ""
+        pre_path = work_dir / f"train_{inp.name}{tag}.pre"
         if not pre_path.exists():
-            print(f"[Kaggle] Preprocessing {resolved} -> {pre_path} ...")
-            subprocess.run([str(bin_path), "preprocess", str(resolved), str(pre_path)], check=True)
+            print(f"[Kaggle] Preprocessing {inp} -> {pre_path} ...")
+            subprocess.run([str(bin_path), "preprocess", str(inp), str(pre_path)], check=True)
+
+        presets = {
+            "2m": (128, 8, 4, 384, 256),
+            "4m": (192, 12, 8, 512, 512),
+            "6m": (192, 16, 8, 512, 512),
+        }
+        dm, nl, nh, dmlp, win = presets[args.preset]
+        use_tpu = args.device == "tpu" or (args.device == "auto" and has_torch_xla())
+
         cmd = [
             sys.executable,
             str(repo_dir / "py_train" / "train_transformer.py"),
-            "--tpu",
             "--data",
             str(pre_path),
+            "--val-bytes",
+            str(args.val_bytes),
             "--out",
             str(args.out),
             "--d-model",
-            "192",
+            str(dm),
             "--n-layers",
-            "12",
+            str(nl),
             "--n-heads",
-            "6",
+            str(nh),
             "--d-mlp",
-            "512",
+            str(dmlp),
             "--window",
-            "512",
+            str(win),
             "--seq-len",
-            "512",
+            str(args.seq_len),
             "--batch-size",
-            "32",
+            str(args.batch_size),
             "--steps",
             str(args.steps),
             "--qat-start",
             str(args.qat_start),
             "--lr",
-            "2e-3",
+            str(args.lr),
+            "--save-every",
+            str(args.save_every),
         ]
-        print("[Kaggle TPU]", " ".join(cmd))
+        if use_tpu:
+            cmd.append("--tpu")
+        print(f"[Kaggle Train preset={args.preset} tpu={use_tpu}]", " ".join(cmd))
         subprocess.run(cmd, cwd=repo_dir, check=True)
 
 

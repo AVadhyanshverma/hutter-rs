@@ -10,6 +10,7 @@ Zero CUDA-only dependencies (uses PyTorch built-in SDPA).
 """
 
 import argparse
+from contextlib import nullcontext
 import math
 import os
 import struct
@@ -48,12 +49,9 @@ class ActQuant(nn.Module):
         if self.training and qat:
             with torch.no_grad():
                 cur = (x.detach().abs().max() / 127.0).clamp(min=1e-6).to(torch.float32)
-                if not self._init_done:
-                    self.scale.copy_(cur)
-                    self.initialized.fill_(True)
-                    self._init_done = True
-                else:
-                    self.scale.mul_(0.98).add_(cur * 0.02)
+                new_scale = torch.where(self.initialized, self.scale * 0.98 + cur * 0.02, cur)
+                self.scale.copy_(new_scale)
+                self.initialized.fill_(True)
         if not qat:
             return x
         s = self.scale.to(x.dtype)
@@ -210,8 +208,8 @@ class ByteTransformer(nn.Module):
         for blk in self.blocks:
             x = blk(x, cos, sin, mask, qat)
 
-        h_final = rms_norm(x)
-        logits = self.lm_head(h_final, qat)
+        h_final = rms_norm(x).float()
+        logits = self.lm_head(h_final.to(x.dtype), qat).float()
         logits = self.logit_softcap * torch.tanh(logits / self.logit_softcap)
         if return_hidden:
             return logits, h_final
@@ -274,10 +272,117 @@ def export_parity_vectors(model: ByteTransformer, tokens_np: np.ndarray, out_pat
         f.write(hidden_np.astype("<f4").tobytes())
 
 
+def xla_sync() -> None:
+    import torch_xla  # type: ignore
+
+    if hasattr(torch_xla, "sync"):
+        torch_xla.sync()
+    else:
+        import torch_xla.core.xla_model as xm  # type: ignore
+
+        xm.mark_step()
+
+
+def probe_tpu_autocast(device: torch.device, enabled: bool):
+    """Return a validated XLA bfloat16 autocast factory, falling back safely across torch_xla versions."""
+    if not enabled:
+        return lambda: nullcontext(), False
+    probe = torch.ones((2, 2), device=device, dtype=torch.float32)
+    try:
+        def make_torch_ac():
+            return torch.autocast("xla", dtype=torch.bfloat16)
+
+        with make_torch_ac():
+            _ = (probe @ probe).sum()
+        xla_sync()
+        return make_torch_ac, True
+    except Exception:
+        pass
+    try:
+        import torch_xla.amp as xamp  # type: ignore
+
+        def make_xla_ac():
+            return xamp.autocast(device, dtype=torch.bfloat16)
+
+        with make_xla_ac():
+            _ = (probe @ probe).sum()
+        xla_sync()
+        return make_xla_ac, True
+    except Exception:
+        return lambda: nullcontext(), False
+
+
+def calibrate_and_export(
+    model: ByteTransformer,
+    raw: np.ndarray,
+    val_raw: np.ndarray | None,
+    seq_len: int,
+    batch_size: int,
+    max_start: int,
+    rng: np.random.Generator,
+    device: torch.device,
+    out_path: Path,
+    parity_out: Path | None,
+    use_tpu: bool,
+    calib_batches: int = 20,
+) -> float | None:
+    # Calibrate activation scales cleanly in eval-warm mode before export
+    was_training = model.training
+    if not bool(model.lm_head.act_q.initialized.item()):
+        model.train()
+        with torch.no_grad():
+            for _ in range(calib_batches):
+                starts = rng.integers(0, max_start, size=batch_size)
+                batch = np.stack([raw[s : s + seq_len] for s in starts])
+                x = torch.from_numpy(batch.astype(np.int64)).to(device)
+                _ = model(x, qat=True)
+                if use_tpu:
+                    xla_sync()
+    else:
+        model.train()
+        with torch.no_grad():
+            for _ in range(min(8, calib_batches)):
+                starts = rng.integers(0, max_start, size=batch_size)
+                batch = np.stack([raw[s : s + seq_len] for s in starts])
+                x = torch.from_numpy(batch.astype(np.int64)).to(device)
+                _ = model(x, qat=True)
+                if use_tpu:
+                    xla_sync()
+
+    val_bpc: float | None = None
+    if val_raw is not None and len(val_raw) > seq_len + 1:
+        model.eval()
+        val_losses: list[float] = []
+        with torch.no_grad():
+            for off in range(0, min(len(val_raw) - seq_len - 1, 200_000), seq_len):
+                chunk = val_raw[off : off + seq_len + 1]
+                vx = torch.from_numpy(chunk[:-1].astype(np.int64))[None, :].to(device)
+                vy = torch.from_numpy(chunk[1:].astype(np.int64))[None, :].to(device)
+                vlogits = model(vx, qat=True)
+                vloss = F.cross_entropy(vlogits.reshape(-1, 256), vy.reshape(-1))
+                if use_tpu:
+                    xla_sync()
+                val_losses.append(float(vloss.item()))
+        if val_losses:
+            val_bpc = (sum(val_losses) / len(val_losses)) / math.log(2.0)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_out = out_path.with_name(out_path.name + ".tmp")
+    export_htfw(model, tmp_out)
+    os.replace(tmp_out, out_path)
+    if parity_out is not None:
+        ref_arr = val_raw if val_raw is not None else raw
+        export_parity_vectors(model, ref_arr, parity_out)
+
+    model.train(was_training)
+    return val_bpc
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", type=Path, required=True, help="Preprocessed training byte file")
     ap.add_argument("--val-data", type=Path, default=None, help="Optional held-out validation byte file")
+    ap.add_argument("--val-bytes", type=int, default=0, help="Hold out trailing N bytes from --data when --val-data is unset")
     ap.add_argument("--out", type=Path, default=Path("model.htfw"))
     ap.add_argument("--parity-out", type=Path, default=None)
     ap.add_argument("--d-model", type=int, default=96)
@@ -290,26 +395,46 @@ def main() -> None:
     ap.add_argument("--steps", type=int, default=1500)
     ap.add_argument("--qat-start", type=int, default=500)
     ap.add_argument("--lr", type=float, default=3e-3)
+    ap.add_argument("--save-every", type=int, default=0, help="Periodically export .htfw checkpoint every N steps")
     ap.add_argument("--tpu", action="store_true", help="Use torch_xla for Kaggle TPU")
+    ap.add_argument("--no-bf16", action="store_true", help="Disable bfloat16 autocast on TPU")
     args = ap.parse_args()
 
     if args.tpu:
+        import torch_xla  # type: ignore
         import torch_xla.core.xla_model as xm  # type: ignore
 
-        device = xm.xla_device()
+        device = torch_xla.device() if hasattr(torch_xla, "device") else xm.xla_device()
         use_amp = False
+        make_tpu_ac, use_tpu_bf16 = probe_tpu_autocast(device, not args.no_bf16)
     elif torch.cuda.is_available():
         device = torch.device("cuda")
         use_amp = True
+        make_tpu_ac, use_tpu_bf16 = (lambda: nullcontext()), False
     else:
         device = torch.device("cpu")
         use_amp = False
+        make_tpu_ac, use_tpu_bf16 = (lambda: nullcontext()), False
 
     torch.manual_seed(42)
-    raw = np.fromfile(args.data, dtype=np.uint8)
-    print(f"Loaded {len(raw):,} training bytes on {device} (amp={use_amp})")
+    full_raw = np.memmap(args.data, dtype=np.uint8, mode="r")
+    if args.val_data is not None:
+        raw = full_raw
+        val_raw = np.memmap(args.val_data, dtype=np.uint8, mode="r")
+    elif args.val_bytes > 0 and len(full_raw) > args.val_bytes + args.seq_len + 2:
+        split = len(full_raw) - args.val_bytes
+        raw = full_raw[:split]
+        val_raw = full_raw[split:]
+    else:
+        raw = full_raw
+        val_raw = None
 
-    val_raw = np.fromfile(args.val_data, dtype=np.uint8) if args.val_data else None
+    print(
+        f"Loaded {len(raw):,} train bytes"
+        + (f" (+ {len(val_raw):,} val bytes)" if val_raw is not None else "")
+        + f" on {device} (cuda_amp={use_amp}, tpu_bf16={use_tpu_bf16})",
+        flush=True,
+    )
 
     model = ByteTransformer(
         vocab_size=256,
@@ -320,23 +445,26 @@ def main() -> None:
         window_size=args.window,
     ).to(device)
     n_params = sum(p.numel() for p in model.parameters())
-    print(f"Model params: {n_params:,} (~{n_params // 2:,} packed int4 bytes)")
+    print(f"Model params: {n_params:,} (~{n_params // 2:,} packed int4 bytes)", flush=True)
 
-    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
+    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01, foreach=False if args.tpu else None)
     scaler = torch.amp.GradScaler("cuda", enabled=True) if use_amp else None
 
     max_start = len(raw) - args.seq_len - 1
     rng = np.random.default_rng(42)
 
     t0 = time.time()
-    loss_acc = 0.0
-    log_every = max(50, args.steps // 15)
+    loss_acc = torch.zeros((), device=device, dtype=torch.float32)
+    log_every = max(50, args.steps // 20)
+    lr_buckets = 25
 
     for step in range(1, args.steps + 1):
         model.train()
         qat = step >= args.qat_start
-        # Cosine LR decay
+        # Quantize LR schedule into discrete buckets on TPU to avoid per-step HLO recompilation
         progress = (step - 1) / max(1, args.steps - 1)
+        if args.tpu:
+            progress = math.floor(progress * lr_buckets) / lr_buckets
         cur_lr = args.lr * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * progress)))
         for pg in opt.param_groups:
             pg["lr"] = cur_lr
@@ -347,7 +475,15 @@ def main() -> None:
         y = torch.from_numpy(batch[:, 1:].astype(np.int64)).to(device)
 
         opt.zero_grad(set_to_none=True)
-        with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
+        if use_amp:
+            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=True):
+                logits = model(x, qat=qat)
+                loss = F.cross_entropy(logits.reshape(-1, 256), y.reshape(-1))
+        elif use_tpu_bf16:
+            with make_tpu_ac():
+                logits = model(x, qat=qat)
+            loss = F.cross_entropy(logits.float().reshape(-1, 256), y.reshape(-1))
+        else:
             logits = model(x, qat=qat)
             loss = F.cross_entropy(logits.reshape(-1, 256), y.reshape(-1))
 
@@ -360,56 +496,63 @@ def main() -> None:
         else:
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
             if args.tpu:
-                import torch_xla.core.xla_model as xm  # type: ignore
+                xla_sync()
 
-                xm.optimizer_step(opt)
-            else:
-                opt.step()
-
-        loss_acc += float(loss.item())
+        loss_acc = loss_acc + loss.detach().float()
         if step % log_every == 0 or step == args.steps:
-            avg_nat = loss_acc / log_every if step % log_every == 0 else loss_acc / (step % log_every)
+            if args.tpu:
+                xla_sync()
+            denom = log_every if step % log_every == 0 else (step % log_every)
+            avg_nat = float(loss_acc.item()) / denom
             avg_bpc = avg_nat / math.log(2.0)
-            loss_acc = 0.0
+            loss_acc.zero_()
             elapsed = time.time() - t0
             print(
                 f"step {step:5d}/{args.steps} | qat={int(qat)} | lr={cur_lr:.2e} | "
-                f"train_bpc={avg_bpc:.4f} | {elapsed:.1f}s"
+                f"train_bpc={avg_bpc:.4f} | {elapsed:.1f}s",
+                flush=True,
             )
 
-    # Calibrate activation scales briefly in fp32 QAT eval-warm mode before export
-    model.float()
-    model.train()
-    with torch.no_grad():
-        for _ in range(20):
-            starts = rng.integers(0, max_start, size=args.batch_size)
-            batch = np.stack([raw[s : s + args.seq_len] for s in starts])
-            x = torch.from_numpy(batch.astype(np.int64)).to(device)
-            _ = model(x, qat=True)
+        if args.save_every > 0 and step % args.save_every == 0 and step < args.steps:
+            val_bpc = calibrate_and_export(
+                model,
+                raw,
+                val_raw,
+                args.seq_len,
+                args.batch_size,
+                max_start,
+                rng,
+                device,
+                args.out,
+                None,
+                args.tpu,
+            )
+            extra = f" | val_bpc={val_bpc:.4f}" if val_bpc is not None else ""
+            print(
+                f"[ckpt step {step}] saved {args.out} ({os.path.getsize(args.out):,} B){extra}",
+                flush=True,
+            )
 
-    if val_raw is not None:
-        model.eval()
-        val_losses = []
-        with torch.no_grad():
-            for off in range(0, min(len(val_raw) - args.seq_len - 1, 200_000), args.seq_len):
-                chunk = val_raw[off : off + args.seq_len + 1]
-                vx = torch.from_numpy(chunk[:-1].astype(np.int64))[None, :].to(device)
-                vy = torch.from_numpy(chunk[1:].astype(np.int64))[None, :].to(device)
-                vlogits = model(vx, qat=True)
-                vloss = F.cross_entropy(vlogits.reshape(-1, 256), vy.reshape(-1))
-                val_losses.append(float(vloss.item()))
-        val_bpc = (sum(val_losses) / len(val_losses)) / math.log(2.0)
-        print(f"Held-out QAT val_bpc (first 200 KB): {val_bpc:.4f}")
-
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    export_htfw(model, args.out)
-    print(f"Exported quantized model to {args.out} ({os.path.getsize(args.out):,} bytes)")
-
+    val_bpc = calibrate_and_export(
+        model,
+        raw,
+        val_raw,
+        args.seq_len,
+        args.batch_size,
+        max_start,
+        rng,
+        device,
+        args.out,
+        args.parity_out,
+        args.tpu,
+    )
+    if val_bpc is not None:
+        print(f"Held-out QAT val_bpc (first 200 KB): {val_bpc:.4f}", flush=True)
+    print(f"Exported quantized model to {args.out} ({os.path.getsize(args.out):,} bytes)", flush=True)
     if args.parity_out is not None:
-        ref_arr = val_raw if val_raw is not None else raw
-        export_parity_vectors(model, ref_arr, args.parity_out)
-        print(f"Exported parity test vectors to {args.parity_out}")
+        print(f"Exported parity test vectors to {args.parity_out}", flush=True)
 
 
 if __name__ == "__main__":

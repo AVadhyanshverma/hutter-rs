@@ -15,9 +15,10 @@
    !python3 hutter-rs/kaggle/kaggle_run.py gpu-check --max-bytes 100000000 --hash-log2 21
    ```
 
-3. **Kaggle TPU Training (`6M+` parameter Transformer -> `/kaggle/working/hutter_6m.htfw`):**
-   Attach a Kaggle TPU VM (`v3-8` / `v5e-8`) and run:
+3. **Kaggle TPU / GPU Training (`6M`-param Transformer -> `/kaggle/working/hutter_6m.htfw`):**
+   Attach a Kaggle TPU (`v3-8` / `v5e-8`) or GPU (`T4` / `P100`) and run:
    ```python
    !git clone https://github.com/AVadhyanshverma/hutter-rs.git
-   !python3 hutter-rs/kaggle/kaggle_run.py tpu-train
+   !python3 hutter-rs/kaggle/kaggle_run.py train
    ```
+   *(Auto-detects TPU `bfloat16` or CUDA `fp16`, saves `/kaggle/working/hutter_6m.htfw` every `2500` steps, and supports `--preset 2m|4m|6m` or `--max-bytes 100000000` for quick `enwik8` runs.)*
